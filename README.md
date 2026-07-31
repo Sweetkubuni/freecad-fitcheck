@@ -16,6 +16,8 @@ profile bounded by the first loop (**outer A**, the hole/pocket).
 Tight wins over loose when both apply. Set *Max gap* to 0 ("off") to
 disable the loose check.
 
+![A too-loose verdict: Ø10 pin in a Ø12 hole](docs/verdict-loose.png)
+
 ## Install
 
 ```
