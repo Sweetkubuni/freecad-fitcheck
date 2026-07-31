@@ -3,11 +3,15 @@
 import FreeCAD as App
 import FreeCADGui as Gui
 import Part
-from PySide import QtWidgets
+from PySide import QtCore, QtWidgets
 
 from . import fitcheck
 
 _PARAMS = App.ParamGet("User parameter:BaseApp/Preferences/Mod/FitCheck")
+
+#: loop A is the hole, loop B is the part - decides which loop a face
+#: with holes, or a tapered wall, resolves to.
+_ROLES = ("outer", "inner")
 
 _COLORS = {
     "green": ("#21ba45", "FITS"),
@@ -204,24 +208,49 @@ class FitCheckDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.information(
                 self, "Fit Check",
                 "Select a closed edge loop first: a circular edge, a face, "
-                "or several edges of one loop.")
+                "or the edges of one loop.")
             return
-        self._set_spec(idx, groups[0])
-        self._invalidate_result()
+        if self._use(idx, groups[0]):
+            self._invalidate_result()
+
+    def _use(self, idx, spec, quiet=False):
+        """Resolve the selection to a loop and show what was found."""
+        role = _ROLES[idx]
+        try:
+            shape, subs = self._resolve(spec)
+            spec["desc"] = fitcheck.loop_from_selection(shape, subs,
+                                                        role).desc
+        except fitcheck.FitCheckError as ex:
+            if not quiet:
+                QtWidgets.QMessageBox.information(
+                    self, "Fit Check", "That selection cannot be used as "
+                    "the %s loop:\n\n%s" % (role, ex))
+            return False
+        except Exception as ex:
+            if not quiet:
+                QtWidgets.QMessageBox.critical(
+                    self, "Fit Check", "Could not read the selection:\n%s"
+                    % ex)
+            return False
+        self._set_spec(idx, spec)
+        return True
 
     def _set_spec(self, idx, spec):
         self._specs[idx] = spec
-        self._loop_labels[idx].setText(
-            "%s: %s" % (spec["obj"], ", ".join(spec["subs"])))
+        text = "%s: %s" % (spec["obj"], ", ".join(spec["subs"]))
+        if spec.get("desc"):
+            text += "<br/><i>%s</i>" % spec["desc"]
+        self._loop_labels[idx].setText(text)
 
     def _prefill_from_selection(self):
         groups = self._selection_groups()
         if len(groups) >= 2:
-            self._set_spec(0, groups[0])
-            self._set_spec(1, groups[1])
-            self._invalidate_result()
+            ok = self._use(0, groups[0], quiet=True)
+            ok = self._use(1, groups[1], quiet=True) or ok
+            if ok:
+                self._invalidate_result()
         elif len(groups) == 1 and self._specs[0] is None:
-            self._set_spec(0, groups[0])
+            self._use(0, groups[0], quiet=True)
 
     def _resolve(self, spec):
         doc = App.getDocument(spec["doc"])
@@ -273,6 +302,7 @@ class FitCheckDialog(QtWidgets.QDialog):
         loose = self.max_gap.value()
         _PARAMS.SetFloat("Tolerance", tol)
         _PARAMS.SetFloat("MaxGap", loose)
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         try:
             shape_a, subs_a = self._resolve(self._specs[0])
             shape_b, subs_b = self._resolve(self._specs[1])
@@ -286,6 +316,8 @@ class FitCheckDialog(QtWidgets.QDialog):
             self._invalidate_result()
             self._set_verdict(None, "Check failed: %s" % ex)
             return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
 
         c = result["clearance"]
         if result["verdict"] == "red":
@@ -300,10 +332,12 @@ class FitCheckDialog(QtWidgets.QDialog):
                         "%.3f mm." % loose)
             else:
                 msg += " Good fit."
-        msg += (" Best orientation of B: %.1f deg. Outer area %.1f mm^2, "
-                "inner area %.1f mm^2."
-                % (result["angle"], result["area_outer"],
-                   result["area_inner"]))
+        dx, dy = result["offset"]
+        shift = (dx * dx + dy * dy) ** 0.5
+        msg += " Best placement: rotate %.1f deg" % result["angle"]
+        msg += (", offset %.3f mm." % shift) if shift > 5e-4 else "."
+        msg += (" Outer area %.1f mm^2, inner area %.1f mm^2."
+                % (result["area_outer"], result["area_inner"]))
         self._set_verdict(result["verdict"], msg)
         App.Console.PrintMessage(
             "FitCheck: %s - %s\n" % (result["verdict"], msg))

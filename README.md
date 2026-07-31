@@ -45,11 +45,26 @@ FreeCAD Mod directory by hand — e.g.
 1. Select a loop on the first body and click **Use selection** for
    *Outer loop A* (or pre-select both loops before opening the dialog).
    A loop can be:
-   - a **circular edge** (holes, shaft rims) — used directly,
-   - a **face** — its outer boundary wire is used,
-   - **two or more edges of the same loop** — the smallest closed planar
-     loop of the body containing all of them. Select two edges when a
-     single edge is ambiguous (every straight edge borders two faces).
+   - a **closed edge** (a circular hole or shaft rim) — used directly,
+   - a **face** — for the part, its outer boundary; for the hole, the
+     hole *through* that face if it has one, so clicking the top face of
+     a plate picks the pocket rather than the plate's outline (a face
+     with several holes is ambiguous and asks you to pick edges),
+   - the **cylindrical or tapered wall of a hole** — resolves to its rim;
+     on a tapered wall the tightest section limits the hole and the
+     widest limits the part,
+   - **the edges of one loop** — any number of them, so a rectangular or
+     irregular outline can be picked edge by edge. They need not be a
+     wire of the body: any set of edges forming one closed planar chain
+     works, even across faces,
+   - **some of the edges of a loop** — the smallest closed planar loop of
+     the body containing all of them is used. Two edges are enough to
+     disambiguate a straight edge, which always borders two faces.
+
+   The dialog reports which loop it resolved to, with its edge count and
+   area, so a wrong pick is visible before you check.
+
+   ![An L-shaped peg seated in an L-shaped pocket](docs/irregular.png)
 2. Same for *Inner loop B* on the second body.
 3. Set *Min clearance* and *Max gap* (persisted between sessions) and
    click **Check fit**.
@@ -78,25 +93,38 @@ ghost never outlives the tool.
 ## How it compares the loops
 
 The check is placement-independent — the bodies can be anywhere, in any
-orientation:
+orientation — and it searches for the best way to seat the part, so
+irregular outlines that only mate at one particular angle and position
+are found:
 
 1. Each loop must bound a planar face. Both sections are mapped onto the
    XY plane about their area centroids.
-2. Candidate relative rotations are tried: alignment of the sections'
-   principal axes of inertia plus 90° steps (covers symmetric sections
-   and the axis-direction ambiguity). The orientation with the largest
-   clearance wins.
-3. Clearance: if B's face lies entirely inside A's, it is the exact
+2. Candidate rotations are collected: principal axes of inertia, 90°
+   steps, and a fast polar screen that compares the hole's smallest
+   radius against the part's largest radius per angular sector. The
+   screen is approximate (it assumes sections are star-shaped about
+   their centroids) and only seeds the exact search.
+3. The best seeds go into a local pattern search over **rotation and
+   in-plane offset** together, maximising clearance. Centroid alignment
+   alone is only optimal for symmetric pairs; an L in an L-pocket, for
+   instance, seats at a small diagonal offset.
+   The search includes diagonal moves — clearance is a minimax of
+   distances, so two constraints (a side wall and an end wall, say) are
+   routinely active at once and no single-axis move improves either.
+4. Clearance: if B's face lies entirely inside A's, it is the exact
    minimum boundary-to-boundary distance; otherwise it is the negative
    worst protrusion of B beyond A (sampled along B, including all
    vertices, so polygon corners are exact).
-4. Looseness: for fitting parts the widest gap around B's boundary is
+5. Looseness: for fitting parts the widest gap around B's boundary is
    also measured (sampled); yellow when it exceeds the max gap.
 
 Limitations: loops must be planar; only translation + rotation is
-considered (no mirroring); the centroid/principal alignment answers "can
-it fit at all", not "does it fit in the assembly's current relative
-position".
+considered (no mirroring); the search is local from several seeds, so a
+pathological outline could in principle have a better placement it does
+not reach; the answer is "can it fit at all", not "does it fit in the
+assembly's current relative position". A check on irregular profiles
+takes a few seconds — the pattern search runs hundreds of exact distance
+evaluations.
 
 ## Scripting / tests
 
@@ -108,14 +136,22 @@ result = fitcheck.check(shape_a, [edge_a], shape_b, [edge_b],
                         tolerance=0.1, max_gap=0.4)
 # result["verdict"] -> "green" / "blue" / "yellow" / "red"
 # result["clearance"] (min gap, signed) and result["gap_max"] in mm
+# result["angle"] deg and result["offset"] (dx, dy) mm: the placement found
 ```
+
+`refine=False` skips the placement search and compares centroid-aligned,
+which is much faster and enough for round or symmetric sections.
+`fitcheck.loop_from_selection(shape, subs, role)` returns a `Loop`
+namedtuple of `wire` and a `desc` string explaining what was resolved;
+`role` is `"outer"` (hole) or `"inner"` (part).
 
 `fitcheck.insertion_placement(result, flip=False)` returns the
 `App.Placement` that moves the inner body into its seated position.
 
-Headless test suite (16 cases — circles, faces, multi-edge
-disambiguation, a rotated+tilted rectangle, insertion placement,
-loose/tight bands, error paths):
+Headless test suite (28 cases — circles, faces with holes, tapered and
+cylindrical walls, multi-edge and partial-edge selection, loose edge
+chains, L-shaped profiles found by rotation and offset, a rotated+tilted
+rectangle, insertion placement, loose/tight bands, error paths):
 
 ```
 "C:\Program Files\FreeCAD 1.0\bin\FreeCADCmd.exe" tests\run_tests.py

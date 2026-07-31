@@ -6,6 +6,7 @@ Run with:  "C:\\Program Files\\FreeCAD 1.0\\bin\\FreeCADCmd.exe" run_tests.py
 import math
 import os
 import sys
+import time
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "freecad-workbench", "FitCheck"))
@@ -16,6 +17,7 @@ import Part  # noqa: E402
 from freecad_fitcheck import fitcheck  # noqa: E402
 
 FAILURES = []
+_T0 = time.time()
 
 
 def expect(name, cond, detail=""):
@@ -99,12 +101,6 @@ expect("square-in-small-circle red",
        "clearance=%.4f expected=%.4f verdict=%s"
        % (r["clearance"], -pen, r["verdict"]))
 
-# two-edge pick must resolve to the 10x10 top loop, not a side face
-loop = fitcheck.loop_from_selection(box, top_edges[:2])
-expect("two-edge loop disambiguation",
-       abs(Part.Face(loop).Area - 100.0) < 1e-6,
-       "area=%.2f" % Part.Face(loop).Area)
-
 # 6: identical circles -> clearance 0 -> blue
 c1 = Part.Wire([Part.makeCircle(5)])
 c2 = Part.Wire([Part.makeCircle(5, App.Vector(30, 40, 7))])
@@ -112,6 +108,12 @@ r = fitcheck.check(c1, [c1], c2, [c2], 0.1)
 expect("identical-circles blue",
        r["verdict"] == "blue" and abs(r["clearance"]) < 1e-6,
        "clearance=%.6f verdict=%s" % (r["clearance"], r["verdict"]))
+
+# two-edge pick must resolve to the 10x10 top loop, not a side face
+loop = fitcheck.loop_from_selection(box, top_edges[:2])
+expect("two-edge loop resolution",
+       abs(Part.Face(loop.wire).Area - 100.0) < 1e-6,
+       "area=%.2f | %s" % (Part.Face(loop.wire).Area, loop.desc))
 
 # 7: insertion placement seats the shaft coaxially in the hole
 r = fitcheck.check(plate, [hole_edge], shaft, [shaft_edge], 0.1)
@@ -178,7 +180,135 @@ r = fitcheck.check(plate, [hole_edge], shaft, [shaft_edge], 0.1)
 expect("no max_gap stays green", r["verdict"] == "green",
        "verdict=%s" % r["verdict"])
 
-# 9: unusable selection -> clear error
+# 9: irregular shapes -------------------------------------------------
+
+def poly(pts, close=True):
+    vs = [App.Vector(x, y, 0) for x, y in pts]
+    if close:
+        vs.append(vs[0])
+    return Part.makePolygon(vs)
+
+# An L-shaped part in an L-shaped pocket 0.4 mm larger all round.  The
+# centroids do NOT coincide when the profiles are seated, so this only
+# passes if the search optimises the offset as well as the rotation.
+L_OUTER = [(0, 0), (30, 0), (30, 12), (12, 12), (12, 30), (0, 30)]
+L_INNER = [(0.4, 0.4), (29.6, 0.4), (29.6, 11.6), (11.6, 11.6),
+           (11.6, 29.6), (0.4, 29.6)]
+l_hole = poly(L_OUTER)
+l_part = poly(L_INNER)
+r = fitcheck.check(l_hole, [l_hole], l_part, [l_part], 0.1, 1.0)
+expect("L-shape in L-pocket green",
+       r["verdict"] == "green" and abs(r["clearance"] - 0.4) < 0.02,
+       "gap=%.4f..%.4f angle=%.1f offset=(%.3f,%.3f) verdict=%s"
+       % (r["clearance"], r["gap_max"], r["angle"],
+          r["offset"][0], r["offset"][1], r["verdict"]))
+
+# The same L-part, rotated 137 deg and shifted, must still be found.
+l_part2 = l_part.copy()
+l_part2.rotate(App.Vector(0, 0, 0), App.Vector(0, 0, 1), 137)
+l_part2.translate(App.Vector(60, -25, 0))
+r = fitcheck.check(l_hole, [l_hole], l_part2, [l_part2], 0.1, 1.0)
+expect("L-shape found under rotation",
+       r["verdict"] == "green" and abs(r["clearance"] - 0.4) < 0.02,
+       "gap=%.4f..%.4f angle=%.1f verdict=%s"
+       % (r["clearance"], r["gap_max"], r["angle"], r["verdict"]))
+
+# This L-part's arm reaches 0.3 mm past the pocket's inner corner, but
+# the arm itself (11.9 mm) is still thinner than the pocket arm (12 mm),
+# so it DOES fit once shifted down - only a search over position finds
+# that, centroid alignment alone reports interference.
+L_OFF = [(0.4, 0.4), (29.6, 0.4), (29.6, 12.3), (11.6, 12.3),
+         (11.6, 29.6), (0.4, 29.6)]
+l_off = poly(L_OFF)
+r = fitcheck.check(l_hole, [l_hole], l_off, [l_off], 0.1, 1.0)
+expect("off-centre L found by repositioning",
+       r["verdict"] != "red" and r["clearance"] >= 0.0,
+       "gap=%.4f offset=(%.3f,%.3f) verdict=%s"
+       % (r["clearance"], r["offset"][0], r["offset"][1], r["verdict"]))
+
+# An arm genuinely thicker than the pocket's 12 mm arms cannot fit at
+# any rotation or position.
+L_FAT = [(0.4, 0.4), (29.6, 0.4), (29.6, 13.0), (11.6, 13.0),
+         (11.6, 29.6), (0.4, 29.6)]
+l_fat = poly(L_FAT)
+r = fitcheck.check(l_hole, [l_hole], l_fat, [l_fat], 0.1, 1.0)
+expect("too-fat L red",
+       r["verdict"] == "red",
+       "clearance=%.4f verdict=%s" % (r["clearance"], r["verdict"]))
+
+# A part that only fits one way round: a keyed (D-shaped) profile in a
+# keyed hole.  Rotating it 180 deg would jam the flat against the arc.
+def keyed(radius, flat):
+    circle = Part.makeCircle(radius, App.Vector(0, 0, 0),
+                             App.Vector(0, 0, 1),
+                             math.degrees(math.acos(flat / radius)),
+                             360 - math.degrees(math.acos(flat / radius)))
+    v = circle.Vertexes
+    return Part.Wire([circle, Part.makeLine(v[-1].Point, v[0].Point)])
+
+r = fitcheck.check(keyed(10.0, 6.0), [keyed(10.0, 6.0)],
+                   keyed(9.8, 5.8), [keyed(9.8, 5.8)], 0.1, 1.0)
+expect("keyed profile fits", r["verdict"] in ("green", "yellow"),
+       "gap=%.4f..%.4f angle=%.1f verdict=%s"
+       % (r["clearance"], r["gap_max"], r["angle"], r["verdict"]))
+
+# 10: multi-edge selection on real bodies ------------------------------
+
+# A plate with a rectangular hole.  Selecting the TOP FACE as the hole
+# must resolve to the hole, not to the plate's outline.
+slot_plate = Part.makeBox(60, 40, 6).cut(
+    Part.makeBox(20, 12, 6, App.Vector(20, 14, 0)))
+top = [f for f in slot_plate.Faces
+       if abs(f.CenterOfMass.z - 6) < 1e-9 and f.Area > 100][0]
+loop = fitcheck.loop_from_selection(slot_plate, [top], "outer")
+expect("face with hole -> the hole (outer role)",
+       abs(Part.Face(loop.wire).Area - 240.0) < 1e-6,
+       "area=%.1f | %s" % (Part.Face(loop.wire).Area, loop.desc))
+loop = fitcheck.loop_from_selection(slot_plate, [top], "inner")
+expect("face with hole -> outline (inner role)",
+       abs(Part.Face(loop.wire).Area - 2400.0) < 1e-6,
+       "area=%.1f | %s" % (Part.Face(loop.wire).Area, loop.desc))
+
+# All four edges of that rectangular hole select the same loop.
+slot_edges = [e for e in top.Edges
+              if all(20 - 1e-6 <= v.Point.x <= 40 + 1e-6
+                     and 14 - 1e-6 <= v.Point.y <= 26 + 1e-6
+                     for v in e.Vertexes)]
+loop = fitcheck.loop_from_selection(slot_plate, slot_edges, "outer")
+expect("four edges of a rectangular hole",
+       len(slot_edges) == 4
+       and abs(Part.Face(loop.wire).Area - 240.0) < 1e-6,
+       "n=%d area=%.1f | %s"
+       % (len(slot_edges), Part.Face(loop.wire).Area, loop.desc))
+
+# A 19.7 x 11.7 peg into that 20 x 12 hole -> 0.15 mm all round.
+peg = Part.makeBox(19.7, 11.7, 10, App.Vector(200, 0, 0))
+peg_top = [f for f in peg.Faces if abs(f.CenterOfMass.z - 10) < 1e-9][0]
+r = fitcheck.check(slot_plate, [top], peg, [peg_top], 0.15, 0.4)
+expect("rect peg in rect hole green",
+       r["verdict"] == "green" and abs(r["clearance"] - 0.15) < 5e-3,
+       "gap=%.4f..%.4f verdict=%s"
+       % (r["clearance"], r["gap_max"], r["verdict"]))
+
+# Selecting the cylindrical WALL of a hole resolves to its rim.
+wall = [f for f in plate.Faces
+        if not isinstance(f.Surface, Part.Plane)][0]
+loop = fitcheck.loop_from_selection(plate, [wall], "outer")
+expect("cylindrical hole wall -> rim",
+       abs(Part.Face(loop.wire).Area - math.pi * 36.0) < 1e-3,
+       "area=%.2f | %s" % (Part.Face(loop.wire).Area, loop.desc))
+
+# Edges that form a closed chain but are not one wire of any body.
+chain = [Part.makeLine(App.Vector(0, 0, 0), App.Vector(10, 0, 0)),
+         Part.makeLine(App.Vector(10, 0, 0), App.Vector(10, 6, 0)),
+         Part.makeLine(App.Vector(10, 6, 0), App.Vector(0, 6, 0)),
+         Part.makeLine(App.Vector(0, 6, 0), App.Vector(0, 0, 0))]
+loop = fitcheck.loop_from_selection(Part.Compound(chain), chain, "inner")
+expect("loose edges forming a closed chain",
+       abs(Part.Face(loop.wire).Area - 60.0) < 1e-6,
+       "area=%.2f | %s" % (Part.Face(loop.wire).Area, loop.desc))
+
+# 11: unusable selection -> clear error
 line = Part.makeLine(App.Vector(0, 0, 0), App.Vector(1, 0, 0))
 try:
     fitcheck.loop_from_selection(line, [line])
@@ -186,7 +316,16 @@ try:
 except fitcheck.FitCheckError as ex:
     expect("open-edge rejected", True, str(ex))
 
+# edges from two different loops -> clear error
+mixed = [slot_edges[0], [e for e in top.Edges if e not in slot_edges][0]]
+try:
+    fitcheck.loop_from_selection(slot_plate, mixed)
+    expect("edges from two loops rejected", False, "no exception raised")
+except fitcheck.FitCheckError as ex:
+    expect("edges from two loops rejected", True, str(ex))
+
 print()
+print("elapsed %.1f s" % (time.time() - _T0))
 if FAILURES:
     print("%d FAILURE(S): %s" % (len(FAILURES), ", ".join(FAILURES)))
 else:
